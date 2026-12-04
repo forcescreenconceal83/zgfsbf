@@ -1,0 +1,398 @@
+"""The chaos audit, kept as tests.
+
+Every case here is one finding from `audit/FINDINGS.md`, reduced to the smallest
+thing that used to be wrong. The ids in the names are the ids in that file.
+
+The point of the file is not coverage. It is that these particular mistakes were
+each made once, shipped, and only found by going looking -- so each one gets a
+test that fails loudly if it comes back.
+"""
+
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pandas as pd
+import pytest
+from conftest import write_project_text
+
+from qanat.models import TransformJobDefinition
+from qanat.store import Store
+
+
+# -------------------------------------------------------- a step and the clock
+def test_w01_store_read_respects_the_replay_clock(tmp_path: Path):
+    """`ctx.store.read()` reached around the as-of views, needing no SQL at all."""
+    s = Store(tmp_path / "t.duckdb")
+    s.write("raw.bars", pd.DataFrame({
+        "date": pd.to_datetime(["2024-01-01", "2024-06-01"]), "close": [1.0, 2.0]}))
+    s.open_pit("2024-02-01")
+    try:
+        assert len(s.read("raw.bars")) == 1, "a read during a replay must see the past only"
+    finally:
+        s.close_pit()
+    assert len(s.read("raw.bars")) == 2
+    s.close()
+
+
+def test_w02_a_timezone_offset_is_not_thrown_away(tmp_path: Path):
+    """Three spellings of one instant compared differently: a New York close was
+    visible four hours before it happened."""
+    s = Store(tmp_path / "t.duckdb")
+    s.write("raw.t", pd.DataFrame({
+        "ts": ["2024-01-01T21:00:00Z", "2024-01-01 16:00:00-05:00", "2024-01-02 06:00:00+09:00"],
+        "who": ["utc", "ny", "seoul"]}))
+    assert len(s.read("raw.t", as_of="2024-01-01T20:00:00")) == 0
+    assert len(s.read("raw.t", as_of="2024-01-01T21:00:00")) == 3
+    s.close()
+
+
+def test_w03_a_utc_stamp_is_visible_at_utc_now(tmp_path: Path):
+    """`fetched_at` landed as TIMESTAMPTZ and rendered in the session zone, so off
+    UTC every landed row was hidden from a replay for the length of the offset."""
+    s = Store(tmp_path / "t.duckdb")
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    s.write("raw.api", pd.DataFrame({"fetched_at": [now], "payload": ["{}"]}))
+    assert len(s.read("raw.api", as_of=now.isoformat())) == 1
+    s.close()
+
+
+@pytest.mark.parametrize(
+    ("col", "value", "expected"),
+    [("time", 1704067200000, "2024-01-01"),   # epoch milliseconds -- USGS, Binance
+     ("ts", 1704067200, "2024-01-01"),        # epoch seconds -- most of the rest
+     ("year", 2024, "2024-01-01")],           # annual macro data
+)
+def test_r01_r04_an_integer_clock_is_read_by_magnitude(tmp_path, col, value, expected):
+    """These raised `Unimplemented type for cast (BIGINT -> TIMESTAMP)` on every
+    as-of read, or were not recognised as a clock at all."""
+    s = Store(tmp_path / "t.duckdb")
+    s.write("raw.q", pd.DataFrame({col: [value], "v": [1]}))
+    assert s.time_column("raw.q") == col
+    assert str(s.max_time("raw.q")).startswith(expected)
+    s.close()
+
+
+# ------------------------------------------------------------ input validation
+@pytest.mark.parametrize("ref", [
+    'features.z" AS SELECT 1; DROP TABLE t; CREATE TABLE "y',   # a name that is SQL
+    "features.Upper",                                            # unaddressable later
+    "features.has space",
+    "features.",
+])
+def test_f01_a_table_name_is_a_name(ref):
+    """The table half of a reference was never validated, and it is interpolated
+    into DDL: `qanat check` passed, then the step dropped a real table."""
+    with pytest.raises(ValueError):
+        TransformJobDefinition(id="x", reads=[], writes=[ref], script="x.sql")
+
+
+# --------------------------------------------------------------- the arithmetic
+# ------------------------------------------------------------- landing the data
+def test_w08_a_reordered_feed_does_not_write_into_the_wrong_columns(tmp_path: Path):
+    """The key matched by name but the insert was positional, so a feed that
+    reordered its columns put dates in the symbol column and reported ok."""
+    s = Store(tmp_path / "t.duckdb")
+    s.write("raw.b", pd.DataFrame({"date": ["2024-01-01"], "symbol": ["A"], "close": [1.0]}))
+    s.write("raw.b", pd.DataFrame({"symbol": ["B"], "date": ["2024-01-02"], "close": [2.0]}),
+            mode="append")
+    got = s.read("raw.b").sort_values("date")
+    assert list(got["symbol"]) == ["A", "B"]
+    assert list(got["close"]) == [1.0, 2.0]
+    s.close()
+
+
+def test_w10_a_null_in_a_key_does_not_defeat_dedup(tmp_path: Path):
+    """`t.k = incoming.k` is never true for a null, so a row with a blank key part
+    was appended again on every single poll, for ever."""
+    s = Store(tmp_path / "t.duckdb")
+    batch = pd.DataFrame({"date": ["2024-01-01", "2024-01-01"], "symbol": ["A", None], "v": [1, 2]})
+    for _ in range(3):
+        s.write("raw.n", batch, mode="append", key=["date", "symbol"])
+    assert len(s.read("raw.n")) == 2
+    s.close()
+
+
+def test_r02_an_all_null_column_is_not_typed_by_a_guess(tmp_path: Path):
+    """A field that is null in the first response became INTEGER, and the day it
+    carried real data every poll failed on a cast."""
+    s = Store(tmp_path / "t.duckdb")
+    s.write("raw.h", pd.DataFrame({"name": ["a"], "counties": [None]}))
+    assert dict(s.table_info("raw.h").columns)["counties"] == "VARCHAR"
+    s.write("raw.h", pd.DataFrame({"name": ["b"], "counties": [["US-MA"]]}), mode="append")
+    assert s.table_info("raw.h").rows == 2
+    s.close()
+
+
+def test_w13_a_float_widens_the_column_instead_of_being_rounded(tmp_path: Path):
+    """A first poll of whole numbers typed the column BIGINT, and 102.5 then
+    silently became 102 -- a sub-dollar price became 0."""
+    s = Store(tmp_path / "t.duckdb")
+    s.write("raw.p", pd.DataFrame({"d": ["2024-01-01"], "close": [102]}))
+    s.write("raw.p", pd.DataFrame({"d": ["2024-01-02"], "close": [102.5]}), mode="append")
+    assert sorted(s.read("raw.p")["close"]) == [102.0, 102.5]
+    s.close()
+
+
+# **W07 and R05/R06 went with their connectors in 0.12.0.** W07 was the csv
+# connector turning KRX `005930` into `5930`, and R05/R06 were the body shapes
+# the public web answers with. Neither connector ships, so neither regression
+# has a surface to come back on -- and a test keeping a deleted module alive is
+# how the module comes back.
+
+
+def test_w15_an_unset_env_var_says_which_one():
+    """It became an empty string, producing `Illegal header value b'Bearer '` or a
+    request sent with a blank key -- and sometimes the actively wrong "rest needs
+    options.url" when the option was set and the variable was not.
+
+    **`rest` is gone and the fix is not**: `expand` moved to `connectors/env.py`
+    and `sec` reads the contact address through it, which is the live caller.
+    """
+    from qanat.connectors.env import expand
+    from qanat.connectors.sec import user_agent
+    from qanat.models import IngestionJobDefinition
+
+    missing: set[str] = set()
+    assert expand("${QANAT_NOT_SET_ANYWHERE}/x", missing) == "${QANAT_NOT_SET_ANYWHERE}/x"
+    assert missing == {"QANAT_NOT_SET_ANYWHERE"}
+
+    src = IngestionJobDefinition(id="px", writes=["raw.p"], connector="sec",
+                 options={"user_agent": "${QANAT_NOT_SET_ANYWHERE}"})
+    with pytest.raises(ValueError, match="QANAT_NOT_SET_ANYWHERE"):
+        user_agent(src)
+
+
+# ------------------------------------------------------------- the graph rules
+def _project(tmp_path: Path, steps: str, files: dict) -> tuple:
+    """The smallest legal project, plus whatever steps a test wants to break."""
+    from qanat.project import load
+
+    (tmp_path / "transforms").mkdir(exist_ok=True)
+    (tmp_path / "seed").mkdir(exist_ok=True)
+    (tmp_path / "seed/b.csv").write_text("date,symbol,close\n2024-01-01,A,1.0\n")
+    (tmp_path / "transforms/norm.sql").write_text("SELECT * FROM raw__b")
+    (tmp_path / "transforms/sorter.py").write_text(
+        "import pandas as pd\ndef run(ctx):\n    return pd.DataFrame("
+        "{'symbol': ['A'], 'weight': [1.0], 'as_of': ['2024-01-01']})\n")
+    for name, body in files.items():
+        (tmp_path / "transforms" / name).write_text(body)
+    write_project_text(tmp_path, 
+        "project: t\nstore: ./data/q.duckdb\n"
+        "stages:\n  - {id: raw, kind: raw}\n  - {id: f, kind: features}\n"
+        "  - {id: weights, kind: weights}\n"
+        "ingestion_job_definitions:\n  - {id: b, to: [raw.b], connector: seed, key: [date, symbol], "
+        "options: {path: ./seed/b.csv}}\n"
+        "transform_job_definitions:\n"
+        "  - {id: norm, from: [raw.b], to: [f.prices], script: transforms/norm.sql}\n"
+        f"{steps}"
+        "  - {id: sorter_h, from: [f.prices], to: [weights.h], script: transforms/sorter.py}\n"
+    )
+    return load(tmp_path)
+
+
+def test_g01_a_loop_between_steps_is_refused(tmp_path: Path):
+    """`order()` gave up on a cycle and ran what was left in file order. On a
+    populated store every step reported ok and the values grew ten-fold per run --
+    the answer depended on how many times you had run the pipeline."""
+    from qanat.project import validate
+
+    p, root = _project(
+        tmp_path,
+        "  - {id: fa, from: [f.b], to: [f.a], script: transforms/fa.sql}\n"
+        "  - {id: fb, from: [f.a], to: [f.b], script: transforms/fb.sql}\n",
+        {"fa.sql": "SELECT * FROM f__b", "fb.sql": "SELECT * FROM f__a"},
+    )
+    rep = validate(p, root)
+    assert any("loop" in e for e in rep.errors), rep.errors
+
+
+def test_g02_two_writers_no_longer_need_one_producer(tmp_path: Path):
+    """Two steps could write one weights table, and the book then counted one
+    portfolio as two steps with identical net."""
+    from qanat.project import validate
+
+    p, root = _project(
+        tmp_path, "  - {id: sorter_g, from: [f.prices], to: [weights.h], script: transforms/sorter.py}\n", {}
+    )
+    rep = validate(p, root)
+    # **The rule is gone**, and what replaced it is stronger: every row names
+    # the execution that wrote it, so the store can say which pass landed which
+    # row rather than inferring it from there being only one candidate. What is
+    # left is that two writers must agree on what identifies a row.
+    assert rep.ok or not any("one writer" in e for e in rep.errors), rep.errors
+
+
+def test_g04_a_var_with_no_option_behind_it_is_refused(tmp_path: Path):
+    """It stayed in the query as a string literal matching nothing, so a typo in a
+    YAML key emptied the table and reported ok."""
+    from qanat.project import validate
+
+    p, root = _project(
+        tmp_path,
+        "  - {id: filt, from: [f.prices], to: [f.q], script: transforms/f.sql, options: {other: A}}\n",
+        {"f.sql": "SELECT * FROM f__prices WHERE symbol = '${sym}'"},
+    )
+    rep = validate(p, root)
+    assert any("${sym}" in e for e in rep.errors), rep.errors
+
+
+def test_f02_a_script_outside_the_project_is_refused(tmp_path: Path):
+    """A step runs the file it names, and `../` was accepted -- so a caller could
+    write a .py file anywhere and then have qanat execute it."""
+    from qanat.project import validate
+
+    p, root = _project(tmp_path, "", {})
+    (tmp_path.parent / "outside.py").write_text("def run(ctx):\n    return None\n")
+    p.transform_job_definitions[-1].script = "../outside.py"
+    rep = validate(p, root)
+    assert any("outside the project" in e for e in rep.errors), rep.errors
+
+
+def test_f07_a_rejected_edit_leaves_the_project_alone(tmp_path: Path):
+    """The edit was applied and validated afterwards, so a rejected one stayed in
+    memory: every later read then reported errors about a step that is not in the
+    file, and every later edit failed against it until the process was restarted."""
+    from qanat.editor import EditorError, save_transform
+    from qanat.project import validate
+
+    p, root = _project(tmp_path, "", {})
+    with pytest.raises(EditorError):
+        save_transform(p, root, {"id": "bogus", "from": ["nope.nothing"], "to": ["f.b1"],
+                            "script": "transforms/sorter.py"}, create_script=False)
+    assert validate(p, root).ok, "the rejected step must not still be in the project"
+    assert "bogus" not in (root / "qanat.yaml").read_text()
+
+
+def test_g03_a_step_whose_upstream_failed_is_skipped(tmp_path: Path):
+    """It recomputed from the last good version, reported ok, and stamped itself as
+    applied -- so one vendor failure left a store that looked green everywhere."""
+    from qanat.runner import run_all
+    from qanat.store import Store
+
+    p, root = _project(
+        tmp_path,
+        "  - {id: fa, from: [f.prices], to: [f.a], script: transforms/fa.py}\n"
+        "  - {id: fb, from: [f.a], to: [f.b], script: transforms/fb.sql}\n",
+        {"fa.py": "def run(ctx):\n    raise RuntimeError('the vendor file was truncated')\n",
+         "fb.sql": "SELECT * FROM f__a"},
+    )
+    store = Store(p.store_url(root))
+    out = {r.definition_id: r for r in run_all(store, p, root)}
+    assert out["fa"].status == "failed"
+    assert out["fb"].status == "skipped", "fb reads what fa did not refresh"
+    store.close()
+
+
+# ------------------------------------------------- the last nine, in 0.1.3
+def test_g05_a_sql_step_cannot_read_a_table_it_did_not_declare(tmp_path: Path):
+    """`ctx.read` refuses an undeclared table and says why. A `.sql` body reached the
+    same table anyway, so the graph drew the wrong edge, `check` warned that a
+    table two steps read "is never read by anything", and `stale()` never marked the
+    consumer -- it stayed a generation behind for ever, reporting ok."""
+    from qanat.project import validate
+
+    p, root = _project(
+        tmp_path,
+        "  - {id: fa, from: [f.prices], to: [f.a], script: transforms/fa.sql}\n"
+        "  - {id: sneak, from: [f.prices], to: [f.b], script: transforms/sneak.sql}\n",
+        {"fa.sql": "SELECT * FROM f__prices",
+         "sneak.sql": "SELECT p.*, a.* FROM f__prices p JOIN f__a a USING (symbol)"},
+    )
+    rep = validate(p, root)
+    assert any("f.a" in e and "declaring" in e for e in rep.errors), rep.errors
+
+
+def test_g05_ctx_sql_is_held_to_the_same_rule(tmp_path: Path):
+    """The Python side of the same hole."""
+    from qanat.context import Context
+    from qanat.models import (
+        IngestionJobDefinition,
+        Project,
+        Stage,
+        TransformJobDefinition,
+    )
+
+    project = Project(
+        name="t",
+        stages=[Stage(id="raw", kind="raw"), Stage(id="w", kind="weights")],
+        ingestion_job_definitions=[IngestionJobDefinition(id="b", writes=["raw.bars"], connector="seed")],
+        transform_job_definitions=[TransformJobDefinition(id="a", reads=[], writes=["w.h"], script="a.py")],
+    )
+    store = Store(tmp_path / "t.duckdb")
+    ctx = Context(store, project, tmp_path, project.transform_job_definitions[0])
+    with pytest.raises(KeyError, match="raw.bars"):
+        ctx.sql("SELECT * FROM raw__bars")
+    store.close()
+
+
+def test_g05_comments_and_strings_are_not_table_names():
+    """The check reads SQL, so it has to ignore the parts of SQL that are text."""
+    from qanat.store import tables_named
+
+    assert tables_named("SELECT * FROM raw__bars") == {"raw.bars"}
+    assert tables_named("-- raw__ghost\nSELECT 1") == set()
+    assert tables_named("SELECT 'raw__ghost' AS x") == set()
+    assert tables_named("/* raw__ghost */ SELECT 1") == set()
+
+
+def test_f13_a_job_that_runs_too_long_gives_its_worker_back(tmp_path: Path):
+    """A job used to hold its slot until the process ended, so four slow ones stopped
+    the scheduler with nothing but warn events to say so.
+
+    Python cannot kill a running thread. What this asserts is the part that can be
+    fixed: the slot comes back and the run row stops saying `running`.
+    """
+    import time
+
+    from qanat.scheduler import Scheduler
+    from qanat.store import Store as S
+
+    p, root = _project(tmp_path, "", {})
+    p.transform_job_definitions[-1].timeout = "1s"
+    store = S(p.store_url(root))
+    sched = Scheduler(store, p, root, workers=2)
+    assert sched.limit("sorter_h") == 1.0
+
+    with sched._lock:
+        sched._inflight.add("sorter_h")
+        sched._deadline["sorter_h"] = time.time() - 0.1   # already overdue
+    store.start_execution(store.open_job("sorter_h", "transform", "2024-01-01"),
+                          "sorter_h", "transform", ["weights.h"])
+    assert sched.reap() == ["sorter_h"]
+    assert "sorter_h" not in sched._inflight
+    left = store.query("SELECT count(*) c FROM _qanat_job_execution WHERE status = 'running'")["c"][0]
+    assert int(left) == 0
+    store.close()
+
+
+def test_f13_a_running_job_can_be_cancelled(tmp_path: Path):
+    from qanat.scheduler import Scheduler
+    from qanat.store import Store as S
+
+    p, root = _project(tmp_path, "", {})
+    store = S(p.store_url(root))
+    sched = Scheduler(store, p, root, workers=2)
+    assert sched.cancel("sorter_h") is False, "nothing is running yet"
+    with sched._lock:
+        sched._inflight.add("sorter_h")
+    assert sched.cancel("sorter_h") is True
+    assert "sorter_h" not in sched._inflight
+    store.close()
+
+
+def test_f13_a_timeout_that_is_not_a_duration_is_caught_at_check_time(tmp_path: Path):
+    from qanat.project import validate
+
+    p, root = _project(tmp_path, "", {})
+    p.transform_job_definitions[-1].timeout = "soon"
+    assert any("timeout must look like" in e for e in validate(p, root).errors)
+
+
+def test_f15_a_store_outside_the_project_is_called_out(tmp_path: Path):
+    """Not wrong, but worth saying: the project and its data then move separately."""
+    from qanat.project import validate
+
+    p, root = _project(tmp_path, "", {})
+    assert not any("outside the project directory" in w for w in validate(p, root).warnings)
+    p.store = "/tmp/somewhere-else.duckdb"
+    assert any("outside the project directory" in w for w in validate(p, root).warnings)
